@@ -2,9 +2,10 @@ package at.ourproject.services
 
 import at.energydash.admin.{RegisterPontonRequest, RegisterPontonService, RegisterPontonServiceHandler, RegisteredPontonReply}
 import at.ourproject.admin.{AdminEegService, AdminEegServiceHandler, UpdateEegReply, UpdateEegRequest}
-import at.ourproject.keycloak.KeycloakClient
+import at.ourproject.keycloak.{AccountStatus, KeycloakAccounts, KeycloakClient}
 import at.ourproject.logging.LogContext
 import at.ourproject.register.{EegRequest, EegResponse, RegisterEegRequest, RegisterEegService, RegisterEegServiceHandler, RegisteredEegReply}
+import at.ourproject.dao.SettlementIntervalType
 import at.ourproject.services.RegisterService._
 import com.typesafe.config.ConfigFactory
 import org.apache.pekko.actor.testkit.typed.scaladsl.{ActorTestKit, LoggingTestKit, TestProbe}
@@ -19,7 +20,6 @@ import org.scalatest.wordspec.AnyWordSpecLike
 import java.util.concurrent.ConcurrentLinkedQueue
 import scala.concurrent.duration.DurationInt
 import scala.concurrent.{Await, Future}
-import scala.util.{Success, Try}
 
 class RegisterServiceActorSpec extends AnyWordSpecLike with Matchers with BeforeAndAfterAll {
 
@@ -77,14 +77,9 @@ class RegisterServiceActorSpec extends AnyWordSpecLike with Matchers with Before
 
   private val RequestFields = Map("request.id" -> "req-1", "tenant.id" -> "TE100002")
 
-  private def keycloak(addTenant: () => Unit): KeycloakClient = new KeycloakClient(null, null) {
-    override def getUserId(email: String): Try[String] = Success("user-id")
-    override def addTenantToUser(userId: String, tenant: String): Unit = addTenant()
-  }
-
   private def pontonRegister(probe: TestProbe[Command]): PontonRegister =
     PontonRegister("TE100002", "te100002",
-      PontonInfo("te100002", "secret", "eda.test", None, None, PontonCommType.KEP), probe.ref)
+      PontonInfo("te100002", "secret", "eda.test", PontonCommType.KEP), probe.ref)
 
   "PontonRegister" should {
     "reply with the success status when registration and update succeed (update 201)" in {
@@ -107,8 +102,8 @@ class RegisterServiceActorSpec extends AnyWordSpecLike with Matchers with Before
       probe.expectMessage(10.seconds, PontonRegisterResponse(200, "registered"))
     }
 
-    "reply with the update status when the EEG update reports a failure" in {
-      AdminStub.reply = () => Future.successful(UpdateEegReply(status = 502, message = "update failed"))
+    "reply 502 with the backend's message when the EEG update reports a failure" in {
+      AdminStub.reply = () => Future.successful(UpdateEegReply(status = 404, message = "update failed"))
       val service = testKit.spawn(RegisterService(null))
       val probe = testKit.createTestProbe[Command]()
 
@@ -117,32 +112,57 @@ class RegisterServiceActorSpec extends AnyWordSpecLike with Matchers with Before
       probe.expectMessage(10.seconds, PontonRegisterResponse(502, "update failed"))
     }
 
-    "reply 500 when the EEG update call fails" in {
+    "reply 502 when the EEG update call fails" in {
       AdminStub.reply = () => Future.failed(new RuntimeException("backend down"))
       val service = testKit.spawn(RegisterService(null))
       val probe = testKit.createTestProbe[Command]()
 
       service ! pontonRegister(probe)
 
-      probe.expectMessageType[PontonRegisterResponse](10.seconds).status shouldBe 500
+      probe.expectMessageType[PontonRegisterResponse](10.seconds).status shouldBe 502
     }
   }
 
   private def eeg(online: Boolean, commType: PontonCommType.Value): Eeg =
     Eeg("te100002", "te100002", "UNITTEST", "UNIT TEST REGISTRATION", "", online,
       AccountInfo(iban = "ATIBAN000111", owner = "Tester", sepa = false),
-      BusinessInfo(legal = EegLegalType.verein, settlementInterval = EegSettlementType.MONTHLY),
+      BusinessInfo(legal = EegLegalType.verein, settlementInterval = SettlementIntervalType.MONTHLY),
       Grid(id = "AT03001", name = "NETZ GR", area = GridAreaType.LOCAL, allocation = GridAllocationType.DYNAMIC),
       Contact(street = "Allee", streetNumber = "1a", city = "Solarvilage", zip = "3456", web = None, phone = None),
-      PontonInfo(username = "te100002", password = "secret", domain = "eda.test", host = None, port = None, pontonCommType = commType),
+      PontonInfo(username = "te100002", password = "secret", domain = "eda.test", pontonCommType = commType),
       UserInfo(username = "tester", password = "", firstname = "Tester", lastname = "Korrekt", email = "tester@test.local"))
 
-  private val newUserKeycloak: KeycloakClient = new KeycloakClient(null, null) {
-    override def checkUserAlreadyExist(email: String): Boolean = false
+  /**
+   * Keycloak without Keycloak: a login of `existing` is linked, any other created; `failing` e-mails fail with `failure`,
+   * `refusing` e-mails get the refusal of an account with less rights, the accounts of `brokenTenants` cannot be listed.
+   * Records the new accounts (login, tenant) and the linked tenants.
+   */
+  private class FakeAccounts(existing: Set[String] = Set.empty, failing: String => Boolean = _ => false,
+                             refusing: String => Boolean = _ => false, brokenTenants: Set[String] = Set.empty,
+                             failure: => Throwable = new RuntimeException("keycloak down")) extends KeycloakAccounts {
+    val created = new ConcurrentLinkedQueue[(KeycloakClient.User, String)]()
+    val linked = new ConcurrentLinkedQueue[String]()
     override def getGroups: List[org.keycloak.representations.idm.GroupRepresentation] = Nil
-    override def createUser(user: KeycloakClient.User, rcNumber: String,
-                            userGroups: List[org.keycloak.representations.idm.GroupRepresentation]): Unit = ()
+    override def ensureAccount(tenant: String, user: KeycloakClient.User,
+                               userGroups: List[org.keycloak.representations.idm.GroupRepresentation]): AccountStatus.Value =
+      if (failing(user.email)) throw failure
+      else if (refusing(user.email)) throw new KeycloakClient.AccountRefused(KeycloakClient.LessRights)
+      else if (existing.contains(user.email)) { linked.add(tenant); AccountStatus.linked }
+      else { created.add(user -> tenant); AccountStatus.created }
+    override def listAccounts(tenant: String): List[KeycloakClient.AccountView] =
+      if (brokenTenants.contains(tenant)) throw new RuntimeException("keycloak down")
+      else List(KeycloakClient.AccountView("ottan", "Anna", "Ott", "anna@test.local", enabled = true, passwordPending = true))
   }
+
+  /** No account has the e-mail yet. */
+  private def newUserKeycloak: FakeAccounts = new FakeAccounts()
+
+  // the reply to a registration without a list: the contact got a new login
+  private val contactCreated = EegRegistered(201, "", List(AccountResult("tester@test.local", "created", "")))
+
+  /** Every lookup of an account fails, as when Keycloak is down. */
+  private def failingKeycloak: KeycloakAccounts =
+    new FakeAccounts(failing = _ => true, failure = new IllegalStateException("keycloak down"))
 
   "RegisterEeg" should {
     "register an online EEG at Ponton with type KEP" in {
@@ -150,9 +170,9 @@ class RegisterServiceActorSpec extends AnyWordSpecLike with Matchers with Before
       val service = testKit.spawn(RegisterService(newUserKeycloak))
       val probe = testKit.createTestProbe[Command]()
 
-      service ! RegisterEeg(eeg(online = true, PontonCommType.KEP), Nil, probe.ref)
+      service ! RegisterEeg(eeg(online = true, PontonCommType.KEP), probe.ref)
 
-      probe.expectMessage(10.seconds, EegRegistered(201, ""))
+      probe.expectMessage(10.seconds, contactCreated)
       PontonStub.registered.size shouldBe 1
       PontonStub.registered.peek().pontonCommType shouldBe "KEP"
     }
@@ -163,7 +183,7 @@ class RegisterServiceActorSpec extends AnyWordSpecLike with Matchers with Before
       val service = testKit.spawn(RegisterService(newUserKeycloak))
       val probe = testKit.createTestProbe[Command]()
 
-      service ! RegisterEeg(eeg(online = true, PontonCommType.MAIL), Nil, probe.ref)
+      service ! RegisterEeg(eeg(online = true, PontonCommType.MAIL), probe.ref)
 
       probe.expectMessage(10.seconds, EegRegisterError(400, MailNotSupported))
       EegStub.registered.size shouldBe 0
@@ -176,7 +196,7 @@ class RegisterServiceActorSpec extends AnyWordSpecLike with Matchers with Before
       val probe = testKit.createTestProbe[Command]()
       val static = eeg(online = false, PontonCommType.NONE)
 
-      service ! RegisterEeg(static.copy(grid = static.grid.copy(allocation = GridAllocationType.STATIC)), Nil, probe.ref)
+      service ! RegisterEeg(static.copy(grid = static.grid.copy(allocation = GridAllocationType.STATIC)), probe.ref)
 
       probe.expectMessage(10.seconds, EegRegisterError(400, StaticAllocationRefused))
       EegStub.registered.size shouldBe 0
@@ -188,30 +208,73 @@ class RegisterServiceActorSpec extends AnyWordSpecLike with Matchers with Before
       val probe = testKit.createTestProbe[Command]()
       val base = eeg(online = false, PontonCommType.NONE)
 
-      service ! RegisterEeg(base.copy(grid = base.grid.copy(area = GridAreaType.P2P)), Nil, probe.ref)
-      probe.expectMessage(10.seconds, EegRegistered(201, ""))
-      service ! RegisterEeg(base.copy(grid = base.grid.copy(area = GridAreaType.EVA)), Nil, probe.ref)
-      probe.expectMessage(10.seconds, EegRegistered(201, ""))
+      service ! RegisterEeg(base.copy(grid = base.grid.copy(area = GridAreaType.P2P)), probe.ref)
+      probe.expectMessage(10.seconds, contactCreated)
+      service ! RegisterEeg(base.copy(grid = base.grid.copy(area = GridAreaType.EVA)), probe.ref)
+      probe.expectMessage(10.seconds, contactCreated)
 
       EegStub.registered.toArray(Array.empty[RegisterEegRequest]).map(_.area).toList shouldBe
         List(RegisterEegRequest.GRID_AREA.P2P, RegisterEegRequest.GRID_AREA.EVA)
     }
 
-    "answer 510 and create no user when Keycloak cannot tell whether the user exists" in {
-      val created = new java.util.concurrent.atomic.AtomicBoolean(false)
-      val kc = new KeycloakClient(null, null) {
-        override def checkUserAlreadyExist(email: String): Boolean = throw new RuntimeException("keycloak down")
-        override def getGroups: List[org.keycloak.representations.idm.GroupRepresentation] = Nil
-        override def createUser(user: KeycloakClient.User, rcNumber: String,
-                                userGroups: List[org.keycloak.representations.idm.GroupRepresentation]): Unit = created.set(true)
-      }
+    "pass the legal form keine to the backend as its gRPC value (platform#287)" in {
+      EegStub.registered.clear()
+      val service = testKit.spawn(RegisterService(newUserKeycloak))
+      val probe = testKit.createTestProbe[Command]()
+      val base = eeg(online = false, PontonCommType.NONE)
+
+      service ! RegisterEeg(base.copy(businessInfo = base.businessInfo.copy(legal = EegLegalType.keine)), probe.ref)
+      probe.expectMessage(10.seconds, contactCreated)
+
+      EegStub.registered.toArray(Array.empty[RegisterEegRequest]).map(_.legal).toList shouldBe
+        List(RegisterEegRequest.EEG_LEGAL.keine)
+    }
+
+    // that no second account is created on such an error is pinned in KeycloakClientSpec ("pass a Keycloak error on
+    // instead of creating a second account"); this fake fails before anything is created
+    "report the contact's login as failed when Keycloak cannot tell whether the user exists" in {
+      val service = testKit.spawn(RegisterService(new FakeAccounts(failing = _ => true)))
+      val probe = testKit.createTestProbe[Command]()
+
+      service ! RegisterEeg(eeg(online = false, PontonCommType.NONE), probe.ref)
+
+      probe.expectMessage(10.seconds, EegRegistered(201, "", List(AccountResult("tester@test.local", "failed", "keycloak down"))))
+    }
+
+    "set up the contact's login with the registered tenant" in {
+      val kc = newUserKeycloak
+      val service = testKit.spawn(RegisterService(kc))
+      val probe = testKit.createTestProbe[Command]()
+      val gea = eeg(online = false, PontonCommType.NONE).copy(tenant = " GC123456-001 ", rcNumber = "GC123456",
+        user = UserInfo(username = "kontakt", password = "start123", firstname = "Tester", lastname = "Korrekt", email = "tester@test.local"))
+
+      service ! RegisterEeg(gea, probe.ref)
+
+      probe.expectMessage(10.seconds, contactCreated)
+      kc.created.toArray.toList shouldBe List(
+        KeycloakClient.User(Some("kontakt"), "Tester", "Korrekt", "tester@test.local", Some("start123")) -> "GC123456-001")
+    }
+
+    "link an existing account of the contact with the community's tenant" in {
+      val kc = new FakeAccounts(existing = Set("tester@test.local"))
       val service = testKit.spawn(RegisterService(kc))
       val probe = testKit.createTestProbe[Command]()
 
-      service ! RegisterEeg(eeg(online = false, PontonCommType.NONE), Nil, probe.ref)
+      service ! RegisterEeg(eeg(online = false, PontonCommType.NONE).copy(tenant = "GC123456-001", rcNumber = "GC123456"), probe.ref)
 
-      probe.expectMessageType[EegRegisterError](10.seconds).code shouldBe 510
-      created.get shouldBe false
+      probe.expectMessage(10.seconds, EegRegistered(201, "", List(AccountResult("tester@test.local", "linked", ""))))
+      kc.linked.toArray.toList shouldBe List("GC123456-001")
+    }
+
+    "refuse an invalid tenant without a list too, before the community is registered" in {
+      EegStub.registered.clear()
+      val service = testKit.spawn(RegisterService(newUserKeycloak))
+      val probe = testKit.createTestProbe[Command]()
+
+      service ! RegisterEeg(eeg(online = false, PontonCommType.NONE).copy(tenant = "TE 100002"), probe.ref)
+
+      probe.expectMessage(10.seconds, EegRegisterError(400, "Tenant ungültig"))
+      EegStub.registered.size shouldBe 0
     }
 
     "not register at Ponton for type NONE" in {
@@ -219,37 +282,16 @@ class RegisterServiceActorSpec extends AnyWordSpecLike with Matchers with Before
       val service = testKit.spawn(RegisterService(newUserKeycloak))
       val probe = testKit.createTestProbe[Command]()
 
-      service ! RegisterEeg(eeg(online = true, PontonCommType.NONE), Nil, probe.ref)
+      service ! RegisterEeg(eeg(online = true, PontonCommType.NONE), probe.ref)
 
-      probe.expectMessage(10.seconds, EegRegistered(201, ""))
+      probe.expectMessage(10.seconds, contactCreated)
       PontonStub.registered.size shouldBe 0
     }
   }
 
-  private class AccountKeycloak(existing: Set[String], failing: Set[String] = Set.empty) extends KeycloakClient(null, null) {
-    val created = new ConcurrentLinkedQueue[String]()
-    override def checkUserAlreadyExist(email: String): Boolean = false
-    override def getGroups: List[org.keycloak.representations.idm.GroupRepresentation] = Nil
-    override def createUser(user: KeycloakClient.User, rcNumber: String,
-                            userGroups: List[org.keycloak.representations.idm.GroupRepresentation]): Unit = ()
-    override def ensureAccount(tenant: String, user: AccountUser,
-                               userGroups: List[org.keycloak.representations.idm.GroupRepresentation]): at.ourproject.keycloak.AccountStatus.Value =
-      if (failing.contains(user.email)) throw new RuntimeException("keycloak down")
-      else if (user.email.startsWith("member")) throw new IllegalStateException(KeycloakClient.LessRights)
-      else if (existing.contains(user.email)) at.ourproject.keycloak.AccountStatus.linked
-      else { created.add(user.email); at.ourproject.keycloak.AccountStatus.created }
-    override def listAccounts(tenant: String): List[KeycloakClient.AccountView] =
-      if (tenant == "BROKEN") throw new RuntimeException("keycloak down")
-      else List(KeycloakClient.AccountView("ottan", "Anna", "Ott", "anna@test.local", enabled = true, passwordPending = true))
-  }
-
   "RegisterEeg with a list of accounts" should {
     "set up exactly the listed accounts and report the result per account" in {
-      val kc = new AccountKeycloak(existing = Set("linked@test.local"), failing = Set("fails@test.local")) {
-        override def createUser(user: KeycloakClient.User, rcNumber: String,
-                                userGroups: List[org.keycloak.representations.idm.GroupRepresentation]): Unit =
-          throw new RuntimeException("the contact must not get a login")
-      }
+      val kc = new FakeAccounts(existing = Set("linked@test.local"), failing = Set("fails@test.local"))
       val service = testKit.spawn(RegisterService(kc))
       val probe = testKit.createTestProbe[Command]()
       val withAccounts = eeg(online = false, PontonCommType.NONE).copy(accounts = Some(List(
@@ -259,7 +301,7 @@ class RegisterServiceActorSpec extends AnyWordSpecLike with Matchers with Before
         AccountUser("Ohne", "Mail", "keine-mail"),
         AccountUser("Neu", "Account", "NEW@test.local"))))
 
-      service ! RegisterEeg(withAccounts, Nil, probe.ref)
+      service ! RegisterEeg(withAccounts, probe.ref)
 
       val reply = probe.expectMessageType[EegRegistered](10.seconds)
       reply.code shouldBe 201
@@ -271,15 +313,12 @@ class RegisterServiceActorSpec extends AnyWordSpecLike with Matchers with Before
 
   "RegisterEeg of a tenant the backend already knows" should {
     // every Keycloak call fails the test: the new admin must not get the community (261015-ca1)
-    def untouchedKeycloak: KeycloakClient = new KeycloakClient(null, null) {
+    def untouchedKeycloak: KeycloakAccounts = new KeycloakAccounts {
       private def unexpected = throw new AssertionError("no Keycloak call expected")
-      override def checkUserAlreadyExist(email: String): Boolean = unexpected
-      override def getUserId(email: String): Try[String] = unexpected
       override def getGroups: List[org.keycloak.representations.idm.GroupRepresentation] = unexpected
-      override def createUser(user: KeycloakClient.User, rcNumber: String,
-                              userGroups: List[org.keycloak.representations.idm.GroupRepresentation]): Unit = unexpected
-      override def ensureAccount(tenant: String, user: AccountUser,
-                                 userGroups: List[org.keycloak.representations.idm.GroupRepresentation]): at.ourproject.keycloak.AccountStatus.Value = unexpected
+      override def ensureAccount(tenant: String, user: KeycloakClient.User,
+                                 userGroups: List[org.keycloak.representations.idm.GroupRepresentation]): AccountStatus.Value = unexpected
+      override def listAccounts(tenant: String): List[KeycloakClient.AccountView] = unexpected
     }
 
     def refused(registration: Eeg) = {
@@ -289,7 +328,7 @@ class RegisterServiceActorSpec extends AnyWordSpecLike with Matchers with Before
         val service = testKit.spawn(RegisterService(untouchedKeycloak))
         val probe = testKit.createTestProbe[Command]()
 
-        service ! RegisterEeg(registration, Nil, probe.ref)
+        service ! RegisterEeg(registration, probe.ref)
 
         probe.expectMessage(10.seconds, EegRegisterError(409, eegAlreadyRegistered("te100002", "te100002")))
         PontonStub.registered.size shouldBe 0
@@ -320,9 +359,9 @@ class RegisterServiceActorSpec extends AnyWordSpecLike with Matchers with Before
         val service = testKit.spawn(RegisterService(newUserKeycloak))
         val probe = testKit.createTestProbe[Command]()
 
-        service ! RegisterEeg(eeg(online = true, PontonCommType.KEP), Nil, probe.ref)
+        service ! RegisterEeg(eeg(online = true, PontonCommType.KEP), probe.ref)
 
-        probe.expectMessage(10.seconds, EegRegisterError(501, "Creating Tenant failed!"))
+        probe.expectMessage(10.seconds, EegRegisterError(502, "Creating Tenant failed!"))
         PontonStub.registered.size shouldBe 0
       } finally EegStub.status = 201
     }
@@ -335,9 +374,9 @@ class RegisterServiceActorSpec extends AnyWordSpecLike with Matchers with Before
         val service = testKit.spawn(RegisterService(newUserKeycloak))
         val probe = testKit.createTestProbe[Command]()
 
-        service ! RegisterEeg(eeg(online = true, PontonCommType.KEP), Nil, probe.ref)
+        service ! RegisterEeg(eeg(online = true, PontonCommType.KEP), probe.ref)
 
-        probe.expectMessage(10.seconds, EegRegisterError(501, "Creating Tenant failed!"))
+        probe.expectMessage(10.seconds, EegRegisterError(502, "Creating Tenant failed!"))
         PontonStub.registered.size shouldBe 0
       } finally EegStub.status = 201
     }
@@ -346,11 +385,11 @@ class RegisterServiceActorSpec extends AnyWordSpecLike with Matchers with Before
   "RegisterEeg with a list and an invalid tenant" should {
     "be refused before the community is registered" in {
       EegStub.registered.clear()
-      val service = testKit.spawn(RegisterService(new AccountKeycloak(existing = Set.empty)))
+      val service = testKit.spawn(RegisterService(new FakeAccounts()))
       val probe = testKit.createTestProbe[Command]()
 
       service ! RegisterEeg(eeg(online = false, PontonCommType.NONE).copy(tenant = "TE 100002",
-        accounts = Some(List(AccountUser("Neu", "Account", "new@test.local")))), Nil, probe.ref)
+        accounts = Some(List(AccountUser("Neu", "Account", "new@test.local")))), probe.ref)
 
       probe.expectMessage(10.seconds, EegRegisterError(400, "Tenant ungültig"))
       EegStub.registered.size shouldBe 0
@@ -359,26 +398,26 @@ class RegisterServiceActorSpec extends AnyWordSpecLike with Matchers with Before
 
   "AddAccount" should {
     "reply 200 with the result" in {
-      val service = testKit.spawn(RegisterService(new AccountKeycloak(existing = Set("linked@test.local"))))
+      val service = testKit.spawn(RegisterService(new FakeAccounts(existing = Set("linked@test.local"))))
       val probe = testKit.createTestProbe[Command]()
 
-      service ! AddAccount("TE100002", AccountUser("Alt", "Account", "linked@test.local"), AccountGroups, probe.ref)
+      service ! AddAccount("TE100002", AccountUser("Alt", "Account", "linked@test.local"), probe.ref)
       probe.expectMessage(10.seconds, AddAccountResponse(200, AccountResult("linked@test.local", "linked", "")))
     }
 
     "reply 400 for invalid input or a missing tenant, 500 when Keycloak fails" in {
-      val service = testKit.spawn(RegisterService(new AccountKeycloak(existing = Set.empty, failing = Set("fails@test.local"))))
+      val service = testKit.spawn(RegisterService(new FakeAccounts(failing = Set("fails@test.local"), refusing = Set("member@test.local"))))
       val probe = testKit.createTestProbe[Command]()
 
-      service ! AddAccount("TE100002", AccountUser("", "Account", "x@test.local"), AccountGroups, probe.ref)
+      service ! AddAccount("TE100002", AccountUser("", "Account", "x@test.local"), probe.ref)
       probe.expectMessageType[AddAccountResponse](10.seconds).status shouldBe 400
-      service ! AddAccount(" ", AccountUser("Neu", "Account", "x@test.local"), AccountGroups, probe.ref)
+      service ! AddAccount(" ", AccountUser("Neu", "Account", "x@test.local"), probe.ref)
       probe.expectMessageType[AddAccountResponse](10.seconds).status shouldBe 400
-      service ! AddAccount("""TE100002","RC999999""", AccountUser("Neu", "Account", "x@test.local"), AccountGroups, probe.ref)
+      service ! AddAccount("""TE100002","RC999999""", AccountUser("Neu", "Account", "x@test.local"), probe.ref)
       probe.expectMessageType[AddAccountResponse](10.seconds).status shouldBe 400
-      service ! AddAccount("TE100002", AccountUser("Kaputt", "Account", "fails@test.local"), AccountGroups, probe.ref)
+      service ! AddAccount("TE100002", AccountUser("Kaputt", "Account", "fails@test.local"), probe.ref)
       probe.expectMessageType[AddAccountResponse](10.seconds).status shouldBe 500
-      service ! AddAccount("TE100002", AccountUser("Mit", "Glied", "member@test.local"), AccountGroups, probe.ref)
+      service ! AddAccount("TE100002", AccountUser("Mit", "Glied", "member@test.local"), probe.ref)
       val refused = probe.expectMessageType[AddAccountResponse](10.seconds)
       refused.status shouldBe 409
       refused.result.message shouldBe KeycloakClient.LessRights
@@ -387,7 +426,7 @@ class RegisterServiceActorSpec extends AnyWordSpecLike with Matchers with Before
 
   "ListAccounts" should {
     "reply with the accounts, or 500 when Keycloak fails" in {
-      val service = testKit.spawn(RegisterService(new AccountKeycloak(existing = Set.empty)))
+      val service = testKit.spawn(RegisterService(new FakeAccounts(brokenTenants = Set("BROKEN"))))
       val probe = testKit.createTestProbe[Command]()
 
       service ! ListAccounts("TE100002", probe.ref)
@@ -406,7 +445,7 @@ class RegisterServiceActorSpec extends AnyWordSpecLike with Matchers with Before
       val probe = testKit.createTestProbe[Command]()
 
       service ! PontonRegister("TE100002", "te100002",
-        PontonInfo("te100002", "secret", "eda.test", None, None, PontonCommType.MAIL), probe.ref)
+        PontonInfo("te100002", "secret", "eda.test", PontonCommType.MAIL), probe.ref)
 
       probe.expectMessage(10.seconds, PontonRegisterResponse(400, MailNotSupported))
       PontonStub.registered.size shouldBe 0
@@ -422,7 +461,7 @@ class RegisterServiceActorSpec extends AnyWordSpecLike with Matchers with Before
       val probe = testKit.createTestProbe[Command]()
 
       service ! PontonRegister("TE100002", "te100002",
-        PontonInfo("te100002", "secret", "eda.test", None, None, PontonCommType.NONE), probe.ref)
+        PontonInfo("te100002", "secret", "eda.test", PontonCommType.NONE), probe.ref)
 
       probe.expectMessage(10.seconds, PontonRegisterResponse(400, NoPontonSelected))
       PontonStub.registered.size shouldBe 0
@@ -430,98 +469,66 @@ class RegisterServiceActorSpec extends AnyWordSpecLike with Matchers with Before
     }
   }
 
-  "AddTenantToUser" should {
-    "reply 200 when Keycloak succeeds" in {
-      val service = testKit.spawn(RegisterService(keycloak(() => ())))
-      val probe = testKit.createTestProbe[Command]()
-
-      service ! AddTenantToUser("TE100002", "user@test.local", probe.ref)
-      probe.expectMessage(10.seconds, AddTenantToUserResponse(200))
-    }
-
-    "reply with an error and keep serving when Keycloak fails" in {
-      val service = testKit.spawn(RegisterService(keycloak(() => throw new RuntimeException("keycloak down"))))
-      val probe = testKit.createTestProbe[Command]()
-
-      service ! AddTenantToUser("TE100002", "user@test.local", probe.ref)
-      probe.expectMessage(10.seconds, AddTenantToUserResponse(500))
-
-      // the actor is still alive and answers the next request
-      service ! AddTenantToUser("TE100002", "user@test.local", probe.ref)
-      probe.expectMessage(10.seconds, AddTenantToUserResponse(500))
-    }
-  }
-
   "RegisterService" should {
     "keep running after an exception escapes a message" in {
-      // getUserId is called in the message handler itself; the first call throws out of it
-      val calls = new java.util.concurrent.atomic.AtomicInteger(0)
-      val throwingKeycloak = new KeycloakClient(null, null) {
-        override def getUserId(email: String): Try[String] =
-          if (calls.getAndIncrement() == 0) throw new RuntimeException("unexpected") else Success("user-id")
-        override def addTenantToUser(userId: String, tenant: String): Unit = ()
-      }
-      val service = testKit.spawn(RegisterService(throwingKeycloak))
+      AdminStub.reply = () => Future.successful(UpdateEegReply(status = 201))
+      val service = testKit.spawn(RegisterService(null))
       val probe = testKit.createTestProbe[Command]()
+      def ponton(rcNumber: String) =
+        PontonRegister("TE100002", rcNumber, PontonInfo("te100002", "secret", "eda.test", PontonCommType.KEP), probe.ref)
 
-      // the message, because error lines of other tests carry their RuntimeException too
-      LoggingTestKit.error[RuntimeException].withMessageContains("unexpected").expect {
-        service ! AddTenantToUser("TE100002", "user@test.local", probe.ref)
+      // the RC number is upper-cased in the message handler itself: without one the handler throws
+      LoggingTestKit.error[NullPointerException].expect {
+        service ! ponton(null)
       }(testKit.system)
       probe.expectNoMessage(500.millis)
 
-      service ! AddTenantToUser("TE100002", "user@test.local", probe.ref)
-      probe.expectMessage(10.seconds, AddTenantToUserResponse(200))
+      service ! ponton("te100002")
+      probe.expectMessage(10.seconds, PontonRegisterResponse(200, "registered"))
     }
   }
 
   "the error lines" should {
-    "carry the exception and no Keycloak user id" in {
-      val service = testKit.spawn(RegisterService(keycloak(() => throw new IllegalStateException("keycloak down"))))
+    "carry the exception, but not its text in the message" in {
+      val service = testKit.spawn(RegisterService(new FakeAccounts(brokenTenants = Set("BROKEN"))))
       val probe = testKit.createTestProbe[Command]()
 
-      LoggingTestKit.error[IllegalStateException]
-        .withMessageContains("Adding tenant TE100002")
-        .withCustom(event => !event.message.contains("user-id") && !event.message.contains("keycloak down"))
+      LoggingTestKit.error[RuntimeException]
+        .withMessageContains("Listing the accounts of tenant BROKEN")
+        .withCustom(event => !event.message.contains("keycloak down"))
         .expect {
-          service ! AddTenantToUser("TE100002", "user@test.local", probe.ref)
+          service ! ListAccounts("BROKEN", probe.ref)
         }(testKit.system)
-      probe.expectMessage(10.seconds, AddTenantToUserResponse(500))
+      probe.expectMessageType[ListAccountsResponse](10.seconds).status shouldBe 500
     }
 
     "carry the exception of a failed Keycloak step of a registration" in {
-      val failing = new KeycloakClient(null, null) {
-        override def checkUserAlreadyExist(email: String): Boolean = throw new IllegalStateException("keycloak down")
-      }
-      val service = testKit.spawn(RegisterService(failing))
+      val service = testKit.spawn(RegisterService(failingKeycloak))
       val probe = testKit.createTestProbe[Command]()
 
       LoggingTestKit.error[IllegalStateException]
-        .withMessageContains("Creating/Updating Keycloak User failed")
+        .withMessageContains("Setting up an account for tenant TE100002 failed")
         .expect {
-          service ! RegisterEeg(eeg(online = false, PontonCommType.NONE), Nil, probe.ref)
+          service ! RegisterEeg(eeg(online = false, PontonCommType.NONE), probe.ref)
         }(testKit.system)
-      probe.expectMessageType[EegRegisterError](10.seconds).code shouldBe 510
+      probe.expectMessageType[EegRegistered](10.seconds).accounts.map(_.status) shouldBe List("failed")
     }
 
     "keep the fields of the request the message was created in, in the actor" in {
-      val service = testKit.spawn(RegisterService(keycloak(() => throw new IllegalStateException("keycloak down"))))
+      val service = testKit.spawn(RegisterService(new FakeAccounts(brokenTenants = Set("BROKEN"))))
       val probe = testKit.createTestProbe[Command]()
 
-      LoggingTestKit.error[IllegalStateException].withMdc(RequestFields).expect {
-        service ! LogContext.scoped(RequestFields)(AddTenantToUser("TE100002", "user@test.local", probe.ref))
+      LoggingTestKit.error[RuntimeException].withMdc(RequestFields).expect {
+        service ! LogContext.scoped(RequestFields)(ListAccounts("BROKEN", probe.ref))
       }(testKit.system)
     }
 
     "keep the fields of the request in the callback of a registration" in {
-      val failing = new KeycloakClient(null, null) {
-        override def checkUserAlreadyExist(email: String): Boolean = throw new IllegalStateException("keycloak down")
-      }
-      val service = testKit.spawn(RegisterService(failing))
+      val service = testKit.spawn(RegisterService(failingKeycloak))
       val probe = testKit.createTestProbe[Command]()
 
       LoggingTestKit.error[IllegalStateException].withMdc(RequestFields).expect {
-        service ! LogContext.scoped(RequestFields)(RegisterEeg(eeg(online = false, PontonCommType.NONE), Nil, probe.ref))
+        service ! LogContext.scoped(RequestFields)(RegisterEeg(eeg(online = false, PontonCommType.NONE), probe.ref))
       }(testKit.system)
     }
   }

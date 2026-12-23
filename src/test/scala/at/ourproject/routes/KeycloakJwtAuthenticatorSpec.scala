@@ -4,7 +4,7 @@ import com.nimbusds.jose.{JWSAlgorithm, JWSHeader}
 import com.nimbusds.jose.crypto.{MACSigner, RSASSASigner}
 import com.nimbusds.jose.jwk.{JWKSet, RSAKey}
 import com.nimbusds.jose.jwk.gen.RSAKeyGenerator
-import com.nimbusds.jose.jwk.source.RemoteJWKSet
+import com.nimbusds.jose.jwk.source.JWKSourceBuilder
 import com.nimbusds.jose.util.DefaultResourceRetriever
 import com.nimbusds.jwt.{JWTClaimsSet, PlainJWT, SignedJWT}
 import com.sun.net.httpserver.HttpServer
@@ -50,7 +50,7 @@ class KeycloakJwtAuthenticatorSpec extends AnyWordSpecLike with Matchers with Be
     server.start()
     // 5 s instead of the default 500 ms fetch timeouts: a slow first request on a cold runner must not fail a test
     authenticator = new KeycloakJwtAuthenticator(s"http://127.0.0.1:${server.getAddress.getPort}/jwks", issuer, audience,
-      Some(new DefaultResourceRetriever(5000, 5000, RemoteJWKSet.DEFAULT_HTTP_SIZE_LIMIT)))
+      Some(new DefaultResourceRetriever(5000, 5000, JWKSourceBuilder.DEFAULT_HTTP_SIZE_LIMIT)))
   }
 
   override def afterAll(): Unit = if (server != null) server.stop(0)
@@ -86,11 +86,32 @@ class KeycloakJwtAuthenticatorSpec extends AnyWordSpecLike with Matchers with Be
       user.map(_.subject) shouldBe Some("user-1")
       user.flatMap(_.preferredUsername) shouldBe Some("user")
     }
-    "accept the issuer case-insensitively (as the service compares it)" in {
-      authenticate(sign(goodClaims.issuer(issuer.toUpperCase).build())).map(_.subject) shouldBe Some("user-1")
+    "read the client and the realm roles of the token" in {
+      val token = sign(goodClaims.claim("azp", "at.ourproject.vfeeg.admin")
+        .claim("realm_access", java.util.Map.of("roles", java.util.List.of("superuser", "EEG_ADMIN"))).build())
+      val user = authenticate(token)
+      user.flatMap(_.azp) shouldBe Some("at.ourproject.vfeeg.admin")
+      user.map(_.realmRoles) shouldBe Some(Set("superuser", "EEG_ADMIN"))
     }
-    // nimbus' own check allows 60 s clock skew; a token expired 30 s ago is only rejected by the
-    // service's zero-tolerance exp check
+    "give no role for a token without realm_access or with a malformed one" in {
+      authenticate(goodToken()).map(_.realmRoles) shouldBe Some(Set.empty[String])
+      authenticate(sign(goodClaims.claim("realm_access", "superuser").build())).map(_.realmRoles) shouldBe Some(Set.empty[String])
+      authenticate(sign(goodClaims.claim("realm_access", java.util.Map.of("roles", "superuser")).build())).map(_.realmRoles) shouldBe Some(Set.empty[String])
+    }
+    "read a null entry of the role list as the text null: the other roles count, null alone is no role" in {
+      def roles(list: java.util.List[String]) =
+        authenticate(sign(goodClaims.claim("realm_access", java.util.Map.of("roles", list)).build())).map(_.realmRoles)
+      roles(java.util.Arrays.asList(null, "superuser")).map(_.contains(RoleDirectives.SuperuserRole)) shouldBe Some(true)
+      roles(java.util.Arrays.asList[String](null)).map(_.contains(RoleDirectives.SuperuserRole)) shouldBe Some(false)
+      roles(java.util.Arrays.asList[String](null)) shouldBe Some(Set("null"))
+    }
+    "reject the issuer in another case (compared exactly, as backend and filestore do)" in {
+      rejects(sign(goodClaims.issuer(issuer.toUpperCase).build()))
+    }
+    "reject a token without iss" in {
+      rejects(sign(goodClaims.issuer(null).build()))
+    }
+    // nimbus' claims check allows 60 s clock skew by default; the service sets it to zero
     "reject a token expired 30 seconds ago" in {
       rejects(sign(goodClaims.expirationTime(secondsAgo(30)).build()))
     }

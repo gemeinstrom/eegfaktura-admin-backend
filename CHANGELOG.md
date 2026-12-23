@@ -6,7 +6,94 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and
 versioning follows the deployment release tags. Detailed diffs stay in the `git log`;
 this changelog highlights the changes relevant for overview and operations.
 
+Changes that are merged but not released yet are in `changelog.d/` (one file per pull request, see its
+README); the release moves them here.
+
 ## [Unreleased]
+
+## [1.7.0] – 2026-12-13
+
+### Changed (contract with eegfaktura-admin)
+- **Refused update: the backend's message is passed on (platform#311):** `POST /admin/master/update` and
+  `/admin/master/update/participant` answer a refusal from eegfaktura-backend with its status and the JSON body
+  `{"message": "<text of the backend>"}` (so far only the status). A failed call (no reply of the backend) answers
+  as before, 500 without internal details. Caller: eegfaktura-admin.
+
+### Fixed
+- **Participant list and read-back without `base.meteringpoint_gap`:** when the table does not exist (admin-backend
+  rolled out before the eegfaktura-backend migration, or the migration rolled back; Postgres 42P01) the participants
+  and the metering point read-back answer with `gaps: []` and one warning in the log, instead of 500. Other database
+  errors still fail.
+
+## [1.6.0] – 2026-12-13
+
+### Added (contract with eegfaktura-backend and eegfaktura-admin)
+- **Supply gaps of a metering point (platform#311):** the update class `SUPPLYGAP` is sent to eegfaktura-backend
+  (`UpdateEegRequest.UPDATE_CLASS`, participant and metering point like `INACTIVESINCE`; `value` passes through). Every
+  metering point JSON for eegfaktura-admin (participants of a tenant, read-back after `/admin/master/update`) carries
+  `gaps: [{"from": "YYYY-MM-DD", "to": "YYYY-MM-DD"}]`, ascending by `from`, `[]` without gaps, read from
+  `base.meteringpoint_gap` (one query per tenant for the participant list). Needs eegfaktura-backend with the table
+  (platform#310) and the `SUPPLYGAP` class. Deploy order: eegfaktura-backend with migration 20261212120000 (base.meteringpoint_gap, backend #196)
+  and the SUPPLYGAP class (backend #197) before admin-backend in every zone — without the table every participant list
+  answers 500.
+
+### Changed
+- **CI: the security scan restores the sbt cache** (shared `security-scan.yml`, synced from eegfaktura-testbench). Its
+  "Build dependencies" job started sbt without a cache and fetched sbt and the build's plugins from Maven Central on every
+  run (HTTP 429 in eda-xp on 2026-12-06); it now restores the repository's sbt cache, read only. The m2 cache key also
+  follows `project/build.properties` and `project/*.scala` (W-261028-mm7). Without `build.sbt` nothing changes.
+- **CI: the security scan also runs for a commit that changes only the CHANGELOG** (shared `security-scan.yml`).
+  Such a commit skipped the whole scan, the secret scan included, and the next push's range starts after it; release
+  commits still build no image (`rolling-release.yml`). The scan results kept for the CI report now carry the line numbers
+  of misconfigurations (W-261207-mm2) and no scan metadata; the secrets summary names the range step's outcome.
+
+## [1.5.0] – 2026-12-06
+
+### Security
+- Security relevant — no default database credentials; the start fails if the password is missing (tracking admin-backend 261205-mm4).
+
+### Fixed
+- Security relevant — details not published (tracking 261205-mm1).
+
+### Changed (contract with eegfaktura-admin)
+Deploy: roll out eegfaktura-admin (with #96) first, then admin-backend.
+- **The routes answer with the real HTTP status** (CQ 261205-mm2-3, -6); the bodies keep their fields:
+  - `POST /eeg/register`: a registered EEG answers **201** (was 200). An error answers with the status its body names
+    (was 400 for every error but 409): 400 and 409 as before; **502** when the backend or eda-xp refused a step or
+    could not be called (body `code` was 501 or 502). Body code 510 no longer occurs.
+  - `POST /eeg/ponton`: a refusal answers with the status its body names (was always 200): 400 as before; **502** when
+    eda-xp or the backend refused or could not be called (body `status` was 500 or the backend's status).
+  - `POST /admin/master/update` and `/update/participant`: a refused update answers with the backend's error status,
+    a failed call with 500 (was always 400).
+  - `POST /eeg/account`, `GET /eeg/accounts`: unchanged.
+- **Registration without an account list**: the result of the contact's login is in `accounts`, as with a list, and
+  an invalid tenant is refused up front (400 „Tenant ungültig“), as with a list.
+- **Token check** (CQ 261205-mm2-9): the issuer is now compared exactly (was case-insensitive), as in backend and
+  filestore; `exp` and `iss` are required, and `nbf` is now checked when a token carries it. Nimbus
+  `DefaultJWTClaimsVerifier` and `JWKSourceBuilder` replace the own checks and the deprecated `RemoteJWKSet`. A token
+  whose keys cannot be fetched is logged as error, apart from a refused token (warn).
+- **Configuration** (CQ 261205-mm2-14): the bundled defaults are `reference.conf` and always apply; the mounted
+  `/conf/application.conf` only needs the keys it changes. A full file as before still works. The database password
+  is also read from `DB_PASSWORD`, the name the zones set. `pekko.http.server.enable-http2` is no longer bundled: pekko-http
+  1.2 does not read it (only `preview.enable-http2`, which the zones' file sets). README: the mechanism, what the
+  zones' file must keep, and `KEYCLOAK_AUTHENTICATOR_JWKS_URL`.
+- Code quality (CQ 261205-mm2-2, -8, -10, -11, -13, -16, -17, -19): one gRPC update call, one settlement enum, one
+  superuser guard and ask timeout, small Keycloak client duplicates, log settings independent of the JVM locale and the
+  java.util.logging bridge installed once (as in eda-xp), the tenant upper-cased with `Locale.ROOT` for Keycloak, health tests without wall-clock bounds, a shared route test
+  helper, small leftovers (unread `pontonInfo.host`/`port` dropped, unknown fields are ignored as before).
+- Code quality, full review (CQ 261205-mm4-2, -3, -5, -6, -7, -8, -9, -10, -11, -12, -13, -14), no change to routes, status codes, JSON bodies, gRPC requests or Keycloak calls: account refusals are a type (`AccountRefused`) instead of a compared text, `RegisterService` depends on the trait `KeycloakAccounts`, the Keycloak configuration is read and loaded once (`Admin`, `TokenCheck`), no `groups` in the registration messages, `AuthenticatedUser` carries the client and the realm roles instead of the claims map (a `null` entry in the role list is read as the text "null" and ignored, the other roles count; before it gave a 500), the token check parses the payload once, `KeycloakClient` repetitions and `NonFatal`, `toUpperCase(Locale.ROOT)` in `RegisterService`, the README `docker run` example starts, redundant logger entries, the routes/services package cycle, tests wait for the actor system and share no answers.
+
+### Removed
+- `GET /eeg/addTenant` and `POST /admin/master/update/eeg` (CQ 261205-mm2-4): no caller in eegfaktura-admin; both
+  answer 404 now.
+
+## [1.4.0] – 2026-11-29
+
+### Added
+- **Legal form „keine“** (platform#287): the registration accepts `businessInfo.legal = "keine"` for communities
+  without a legal entity (GEA, P2P) and passes it to the backend as gRPC `RegisterEegRequest.EEG_LEGAL.keine = 3`.
+  Contract change with eegfaktura-backend: roll out the backend (with `keine`) first, it refuses a legal form it does
+  not know; eegfaktura-admin offers the value.
 
 ### Changed
 - **CI: no image build for a commit that only changes `CHANGELOG.md`** (platform#239): pushes and pull requests whose

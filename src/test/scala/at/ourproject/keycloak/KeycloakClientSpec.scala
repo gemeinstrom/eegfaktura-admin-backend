@@ -9,55 +9,97 @@ class KeycloakClientSpec extends AnyWordSpecLike with Matchers {
   // buildUsername uses neither the admin client nor the config
   private val client = new KeycloakClient(null, null)
 
-  "checkUserAlreadyExist" should {
-    def client(search: String => java.util.List[UserRepresentation]): KeycloakClient = new KeycloakClient(null, null) {
-      override protected def searchUsersByEmail(email: String): java.util.List[UserRepresentation] = search(email)
-    }
-
-    "be true when a user has the e-mail" in {
-      client(_ => java.util.List.of(new UserRepresentation())).checkUserAlreadyExist("a@test.local") shouldBe true
-    }
-
-    "be false when no user has the e-mail" in {
-      client(_ => java.util.List.of()).checkUserAlreadyExist("a@test.local") shouldBe false
-    }
-
-    "pass a Keycloak error on instead of reading it as 'does not exist'" in {
-      val kc = client(_ => throw new jakarta.ws.rs.ProcessingException("keycloak down"))
-      a[jakarta.ws.rs.ProcessingException] should be thrownBy kc.checkUserAlreadyExist("a@test.local")
-    }
-  }
-
   "ensureAccount" should {
     // records what ensureAccount does instead of calling Keycloak
     class Recording(search: String => java.util.List[UserRepresentation]) extends KeycloakClient(null, null) {
       val calls = scala.collection.mutable.ListBuffer[String]()
       override protected def searchUsersByEmail(email: String): java.util.List[UserRepresentation] = search(email)
-      override def createUser(user: KeycloakClient.User, rcNumber: String,
-                              userGroups: List[org.keycloak.representations.idm.GroupRepresentation]): Unit = calls += "create"
-      override def configureUser(userId: String, tenant: String, userInfo: at.ourproject.services.RegisterService.UserInfo,
-                                 userGroups: List[org.keycloak.representations.idm.GroupRepresentation]): Unit = calls += s"configure $userId"
+      override def createUser(user: KeycloakClient.User, tenant: String,
+                              userGroups: List[org.keycloak.representations.idm.GroupRepresentation]): Unit =
+        calls += s"create ${user.username.getOrElse("-")} $tenant"
+      override def configureUser(userId: String, tenant: String, userInfo: KeycloakClient.User,
+                                 userGroups: List[org.keycloak.representations.idm.GroupRepresentation]): Unit =
+        calls += s"configure $userId $tenant"
     }
-    val person = at.ourproject.services.RegisterService.AccountUser("Maria", "Muster", "a@test.local")
+    val person = KeycloakClient.User(None, "Maria", "Muster", "a@test.local", None)
 
-    "create an account when no user has the e-mail" in {
+    "create an account with the tenant when no user has the e-mail" in {
       val kc = new Recording(_ => java.util.List.of())
-      kc.ensureAccount("RC100001", person, Nil) shouldBe AccountStatus.created
-      kc.calls shouldBe List("create")
+      kc.ensureAccount("GC123456-001", person, Nil) shouldBe AccountStatus.created
+      kc.calls shouldBe List("create - GC123456-001")
+    }
+
+    "create the account with the username it is given" in {
+      val kc = new Recording(_ => java.util.List.of())
+      kc.ensureAccount("RC100001", person.copy(username = Some("maria")), Nil) shouldBe AccountStatus.created
+      kc.calls shouldBe List("create maria RC100001")
     }
 
     "link the existing account" in {
       val user = new UserRepresentation()
       user.setId("user-1")
       val kc = new Recording(_ => java.util.List.of(user))
-      kc.ensureAccount("RC100001", person, Nil) shouldBe AccountStatus.linked
-      kc.calls shouldBe List("configure user-1")
+      kc.ensureAccount("GC123456-001", person, Nil) shouldBe AccountStatus.linked
+      kc.calls shouldBe List("configure user-1 GC123456-001")
     }
 
     "pass a Keycloak error on instead of creating a second account" in {
       val kc = new Recording(_ => throw new jakarta.ws.rs.ProcessingException("keycloak down"))
       a[jakarta.ws.rs.ProcessingException] should be thrownBy kc.ensureAccount("RC100001", person, Nil)
       kc.calls shouldBe empty
+    }
+  }
+
+  // A broken classpath (platform#190) surfaces as a LinkageError from the admin client; it has to end up as before
+  // (an error of the account, not an exception that leaves the per-account Try of RegisterService).
+  "a LinkageError from the Keycloak admin client" should {
+    import java.lang.reflect.{InvocationHandler, Method, Proxy}
+    import org.keycloak.admin.client.resource.{RealmResource, UserResource, UsersResource}
+
+    def proxy[T](iface: Class[T])(answer: String => AnyRef): T =
+      Proxy.newProxyInstance(iface.getClassLoader, Array[Class[_]](iface), new InvocationHandler {
+        override def invoke(p: AnyRef, m: Method, args: Array[AnyRef]): AnyRef = answer(m.getName)
+      }).asInstanceOf[T]
+
+    val broken = new NoClassDefFoundError("org/jboss/resteasy/Missing")
+    val person = KeycloakClient.User(None, "Maria", "Muster", "a@test.local", None)
+
+    // a verified account without a community; the other calls of configureUser answer nothing
+    def userResource(failing: String): UserResource = proxy(classOf[UserResource]) {
+      case `failing` => throw broken
+      case "toRepresentation" =>
+        val u = new UserRepresentation()
+        u.setEmailVerified(true)
+        u
+      case "groups" | "credentials" => java.util.List.of()
+      case _ => null
+    }
+
+    def client(onUsers: UsersResource, onRealm: RealmResource = null) = new KeycloakClient(null, null) {
+      override protected def users: UsersResource = onUsers
+      override protected def realm: RealmResource = onRealm
+    }
+
+    "be an error of the account when configuring it fails" in {
+      val kc = client(proxy(classOf[UsersResource]) { case "get" => throw broken })
+      val e = the[RuntimeException] thrownBy kc.configureUser("user-1", "RC100001", person, Nil)
+      e.getCause shouldBe broken
+    }
+
+    "leave the account as it is when its credentials cannot be read" in {
+      val kc = client(proxy(classOf[UsersResource]) { case "get" => userResource("credentials") })
+      noException should be thrownBy kc.configureUser("user-1", "RC100001", person, Nil)
+    }
+
+    "not fail the account when the set-password mail cannot be sent" in {
+      val kc = client(proxy(classOf[UsersResource]) { case "get" => userResource("executeActionsEmail") })
+      noException should be thrownBy kc.configureUser("user-1", "RC100001", person, Nil)
+    }
+
+    "be a RuntimeException when the groups are read" in {
+      val kc = client(null, proxy(classOf[RealmResource]) { case "groups" => throw broken })
+      val e = the[RuntimeException] thrownBy kc.getGroups
+      e.getCause shouldBe broken
     }
   }
 
