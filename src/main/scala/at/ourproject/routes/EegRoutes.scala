@@ -4,7 +4,7 @@ import org.apache.pekko.http.scaladsl.server.Directives._
 import org.apache.pekko.http.scaladsl.server.Route
 import org.apache.pekko.http.scaladsl.server.directives.Credentials
 import at.ourproject.dao.Dao
-import at.ourproject.json.JsonFormater._
+import at.ourproject.json.JsonFormatter._
 import at.ourproject.logging.AccessLog
 import com.github.pjfanning.pekkohttpcirce.FailFastCirceSupport._
 import io.circe.generic.auto._
@@ -15,8 +15,7 @@ class EegRoutes (daos: Dao, akkaAuthenticator: Credentials => Future[Option[Auth
 
   private val eegRoutes = {
       pathPrefix("vfeeg") {
-        KeycloakJwtAuthenticator.authenticated(akkaAuthenticator) { user: AuthenticatedUser =>
-          RoleDirectives.requireSuperuser(user) {
+        RoleDirectives.superuserOnly(akkaAuthenticator) {
           AccessLog.path("eeg") {
             get {
               complete(daos.eegRepository.getAll)
@@ -34,7 +33,6 @@ class EegRoutes (daos: Dao, akkaAuthenticator: Credentials => Future[Option[Auth
               complete(daos.operatorRepository.getAll)
             }
           }
-                  }
         }
       }
   }
